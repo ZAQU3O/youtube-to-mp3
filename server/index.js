@@ -5,6 +5,7 @@ const fs = require('fs-extra');
 const ffmpeg = require('fluent-ffmpeg');
 const ffmpegStatic = require('ffmpeg-static');
 const play = require('play-dl');
+const YTDlpWrap = require('yt-dlp-wrap').default;
 const cors = require('cors');
 
 const app = express();
@@ -12,6 +13,8 @@ const PORT = process.env.PORT || 3001;
 
 // Configurar FFmpeg
 ffmpeg.setFfmpegPath(ffmpegStatic);
+
+// play-dl configurado (sem token necessário para uso básico)
 
 // Middleware
 app.use(cors());
@@ -85,55 +88,261 @@ const isValidYouTubeUrl = (url) => {
   return youtubeRegex.test(url);
 };
 
-// Função alternativa usando play-dl
-const downloadWithPlayDl = async (url, outputPath, title) => {
-  try {
-    console.log('🔄 Tentando conversão com play-dl...');
-    
-    // Obter stream de áudio diretamente
-    const stream = await play.stream(url, { 
-      quality: 2, // audio only
-      discordPlayerCompatibility: false 
-    });
-    
-    if (!stream || !stream.stream) {
-      throw new Error('Não foi possível obter stream de áudio');
-    }
-
-    console.log('✅ Stream obtido com play-dl, iniciando conversão...');
-    
-    return new Promise((resolve, reject) => {
+// Função usando yt-dlp de forma mais robusta
+const downloadWithYTDlp = async (url, outputPath, title) => {
+  return new Promise(async (resolve, reject) => {
+    try {
+      console.log('🎵 Tentando conversão com yt-dlp...');
+      
       const timeout = setTimeout(() => {
-        reject(new Error('Timeout na conversão com play-dl'));
+        reject(new Error('Timeout na conversão yt-dlp'));
       }, 300000); // 5 minutos
 
-      ffmpeg(stream.stream)
+      // Primeiro, tentar obter informações do vídeo para validar
+      try {
+        const videoInfo = await play.video_info(url);
+        if (!videoInfo?.video_details) {
+          throw new Error('Vídeo não encontrado');
+        }
+        console.log('📋 Vídeo validado:', videoInfo.video_details.title);
+      } catch (infoError) {
+        console.log('⚠️ Não foi possível validar com play-dl, continuando com yt-dlp...');
+      }
+
+      // Usar spawn do Node.js para executar yt-dlp
+      const { spawn } = require('child_process');
+      
+      // Tentar diferentes comandos yt-dlp (Python primeiro no Windows)
+      const ytdlpCommands = ['python', 'yt-dlp', 'youtube-dl'];
+      
+      let success = false;
+      
+      for (const command of ytdlpCommands) {
+        try {
+          console.log(`🔄 Tentando comando: ${command}`);
+          
+          let args;
+          if (command === 'python') {
+            args = [
+              '-m', 'yt_dlp',
+              '--extract-audio',
+              '--audio-format', 'mp3',
+              '--audio-quality', '320K',
+              '--no-playlist',
+              '--output', outputPath.replace('.mp3', '.%(ext)s'),
+              url
+            ];
+          } else {
+            args = [
+              '--extract-audio',
+              '--audio-format', 'mp3',
+              '--audio-quality', '320K',
+              '--no-playlist',
+              '--output', outputPath.replace('.mp3', '.%(ext)s'),
+              url
+            ];
+          }
+
+          const process = spawn(command, args);
+          
+          process.stdout.on('data', (data) => {
+            console.log(`📊 yt-dlp: ${data.toString().trim()}`);
+          });
+
+          process.stderr.on('data', (data) => {
+            const errorStr = data.toString().trim();
+            if (errorStr.includes('%')) {
+              console.log(`📊 Progresso: ${errorStr}`);
+            } else {
+              console.log(`ℹ️ yt-dlp info: ${errorStr}`);
+            }
+          });
+
+          process.on('close', (code) => {
+            clearTimeout(timeout);
+            if (code === 0) {
+              console.log('✅ Download yt-dlp concluído:', outputPath);
+              success = true;
+              resolve(outputPath);
+            } else {
+              console.error(`❌ yt-dlp falhou com código: ${code}`);
+              if (!success) {
+                reject(new Error(`yt-dlp falhou com código ${code}`));
+              }
+            }
+          });
+
+          process.on('error', (error) => {
+            console.log(`⚠️ Comando ${command} não encontrado:`, error.message);
+            // Continuar para o próximo comando
+          });
+
+          // Aguardar um pouco para ver se o processo inicia
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          
+          // Se chegou aqui sem erro, sair do loop
+          break;
+          
+        } catch (cmdError) {
+          console.log(`⚠️ Erro com comando ${command}:`, cmdError.message);
+          continue;
+        }
+      }
+      
+      if (!success) {
+        throw new Error('yt-dlp não está instalado ou não funcionou');
+      }
+
+    } catch (error) {
+      console.error('❌ Erro geral yt-dlp:', error);
+      reject(error);
+    }
+  });
+};
+
+// Nova abordagem mais simples usando FFmpeg diretamente
+const downloadWithDirectFFmpeg = async (url, outputPath, title) => {
+  return new Promise(async (resolve, reject) => {
+    try {
+      console.log('🎵 Tentando download direto com FFmpeg...');
+      
+      const timeout = setTimeout(() => {
+        reject(new Error('Timeout na conversão'));
+      }, 300000); // 5 minutos
+
+      // Usar FFmpeg diretamente com a URL do YouTube
+      ffmpeg(url)
         .toFormat('mp3')
         .audioBitrate(320)
         .audioChannels(2)
         .audioFrequency(44100)
+        .outputOptions([
+          '-vn', // Sem vídeo
+          '-ar', '44100', // Sample rate
+          '-ac', '2', // Stereo
+          '-b:a', '320k' // Bitrate
+        ])
         .on('start', (commandLine) => {
-          console.log('🎵 FFmpeg iniciado com play-dl:', commandLine);
+          console.log('🎵 FFmpeg iniciado:', commandLine.substring(0, 100) + '...');
         })
         .on('progress', (progress) => {
           if (progress.percent) {
-            console.log(`📊 Progresso play-dl: ${Math.round(progress.percent)}%`);
+            console.log(`📊 Progresso: ${Math.round(progress.percent)}%`);
           }
         })
         .on('end', () => {
           clearTimeout(timeout);
-          console.log('✅ Conversão concluída com play-dl:', outputPath);
+          console.log('✅ Download direto concluído:', outputPath);
           resolve(outputPath);
         })
         .on('error', (error) => {
           clearTimeout(timeout);
-          console.error('❌ Erro FFmpeg com play-dl:', error);
+          console.error('❌ Erro FFmpeg direto:', error);
+          reject(error);
+        })
+        .save(outputPath);
+
+    } catch (error) {
+      console.error('❌ Erro no download direto:', error);
+      reject(error);
+    }
+  });
+};
+
+// Função usando play-dl melhorada (evita URLs undefined)
+const downloadWithPlayDlRobust = async (url, outputPath, title) => {
+  try {
+    console.log('🔄 Tentando com play-dl robusto...');
+    
+    // Primeira validação: obter informações do vídeo
+    const videoInfo = await play.video_info(url);
+    if (!videoInfo || !videoInfo.video_details) {
+      throw new Error('Não foi possível obter informações do vídeo');
+    }
+
+    console.log('📋 Vídeo validado:', videoInfo.video_details.title);
+    
+    // Verificar se há formatos disponíveis
+    if (!videoInfo.format || videoInfo.format.length === 0) {
+      throw new Error('Nenhum formato disponível');
+    }
+
+    // Filtrar formatos de áudio válidos (menos restritivo)
+    let audioFormats = videoInfo.format.filter(format => 
+      format.mimeType && 
+      format.mimeType.includes('audio') && 
+      format.url && 
+      format.url !== 'undefined' && 
+      format.url.startsWith('http')
+    );
+
+    console.log('🎵 Formatos de áudio puros encontrados:', audioFormats.length);
+
+    // Se não há formatos apenas de áudio, tentar formatos com vídeo também
+    if (audioFormats.length === 0) {
+      audioFormats = videoInfo.format.filter(format => 
+        format.url && 
+        format.url !== 'undefined' && 
+        format.url.startsWith('http') &&
+        (format.mimeType.includes('audio') || format.mimeType.includes('video'))
+      );
+      console.log('🎵 Formatos com áudio (incluindo vídeo) encontrados:', audioFormats.length);
+    }
+
+    if (audioFormats.length === 0) {
+      throw new Error('Nenhum formato com áudio válido encontrado');
+    }
+
+    // Usar o melhor formato de áudio
+    const bestFormat = audioFormats.reduce((best, current) => {
+      const bestBitrate = parseInt(best.bitrate) || 0;
+      const currentBitrate = parseInt(current.bitrate) || 0;
+      return currentBitrate > bestBitrate ? current : best;
+    });
+
+    console.log('🎯 Formato selecionado:', {
+      bitrate: bestFormat.bitrate,
+      mimeType: bestFormat.mimeType,
+      url: bestFormat.url ? 'Válida' : 'Inválida'
+    });
+
+    // Conversão usando a URL do formato
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        reject(new Error('Timeout na conversão play-dl'));
+      }, 300000);
+
+      console.log('🎵 Iniciando conversão com URL direta...');
+
+      ffmpeg(bestFormat.url)
+        .toFormat('mp3')
+        .audioBitrate(320)
+        .audioChannels(2)
+        .audioFrequency(44100)
+        .outputOptions(['-vn']) // Remover vídeo se houver
+        .on('start', () => {
+          console.log('✅ FFmpeg iniciado com formato direto');
+        })
+        .on('progress', (progress) => {
+          if (progress.percent) {
+            console.log(`📊 Progresso: ${Math.round(progress.percent)}%`);
+          }
+        })
+        .on('end', () => {
+          clearTimeout(timeout);
+          console.log('✅ Conversão concluída:', outputPath);
+          resolve(outputPath);
+        })
+        .on('error', (error) => {
+          clearTimeout(timeout);
+          console.error('❌ Erro na conversão:', error);
           reject(error);
         })
         .save(outputPath);
     });
+
   } catch (error) {
-    console.error('❌ Erro geral play-dl:', error);
+    console.error('❌ Erro play-dl robusto:', error);
     throw error;
   }
 };
@@ -180,85 +389,82 @@ app.post('/api/convert-youtube', async (req, res) => {
       return res.status(400).json({ error: 'URL do YouTube é obrigatória' });
     }
 
-    // Validar URL do YouTube
-    if (!ytdl.validateURL(url)) {
+    // Validar URL do YouTube com regex simples
+    if (!isValidYouTubeUrl(url)) {
       return res.status(400).json({ error: 'URL do YouTube inválida' });
     }
 
-    console.log('Processando URL:', url);
+    console.log('🎵 Processando URL:', url);
 
-    // Obter informações do vídeo com timeout e retry
-    let videoInfo;
-    try {
-      videoInfo = await Promise.race([
-        ytdl.getInfo(url, {
-          requestOptions: {
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
-            }
-          }
-        }),
-        new Promise((_, reject) => 
-          setTimeout(() => reject(new Error('Timeout ao obter informações do vídeo')), 30000)
-        )
-      ]);
-    } catch (infoError) {
-      console.error('Erro ao obter informações do vídeo:', infoError);
-      throw new Error('Não foi possível acessar este vídeo. Pode estar privado ou restrito.');
+    // Validar URL novamente antes de processar
+    let cleanUrl = url.trim();
+    if (!cleanUrl || cleanUrl === 'undefined' || cleanUrl === 'null') {
+      return res.status(400).json({ 
+        error: 'URL inválida ou vazia',
+        suggestion: 'Por favor, forneça uma URL válida do YouTube'
+      });
     }
 
-    const videoTitle = videoInfo.videoDetails.title;
+    console.log('🔍 URL limpa para processamento:', cleanUrl);
+
+    // Obter informações do vídeo usando play-dl
+    let videoInfo;
+    try {
+      console.log('📋 Obtendo informações do vídeo...');
+      videoInfo = await Promise.race([
+        play.video_info(cleanUrl),
+        new Promise((_, reject) => 
+          setTimeout(() => reject(new Error('Timeout ao obter informações')), 30000)
+        )
+      ]);
+
+      if (!videoInfo?.video_details) {
+        throw new Error('Informações do vídeo não disponíveis');
+      }
+    } catch (infoError) {
+      console.error('❌ Erro ao obter informações:', infoError);
+      return res.status(400).json({ 
+        error: 'Não foi possível acessar este vídeo',
+        suggestion: 'Verifique se o vídeo é público e a URL está correta'
+      });
+    }
+
+    const videoTitle = videoInfo.video_details.title;
     const sanitizedTitle = sanitizeFilename(videoTitle);
     
     const outputFilename = `${sanitizedTitle}-${Date.now()}.mp3`;
     const outputPath = path.join(__dirname, 'downloads', outputFilename);
 
-    console.log('🎵 Iniciando download do áudio:', videoTitle);
+    console.log('🚀 Iniciando conversão:', videoTitle);
 
-    // Usar play-dl diretamente (mais estável que ytdl-core atualmente)
-    try {
-      console.log('🚀 Usando play-dl para conversão...');
-      await downloadWithPlayDl(url, outputPath, sanitizedTitle);
-      console.log('✅ Conversão concluída com sucesso!');
-    } catch (playDlError) {
-      console.error('❌ Erro com play-dl:', playDlError);
-      
-      // Se play-dl falhar, tentar ytdl-core como backup
-      console.log('🔄 Tentando backup com ytdl-core...');
+    // Tentar múltiplas abordagens (yt-dlp primeiro por ser mais confiável)
+    const methods = [
+      { name: 'YT-DLP', fn: downloadWithYTDlp },
+      { name: 'Play-dl Robusto', fn: downloadWithPlayDlRobust },
+      { name: 'FFmpeg Direto', fn: downloadWithDirectFFmpeg }
+    ];
+
+    let lastError = null;
+    let success = false;
+
+    for (const method of methods) {
       try {
-        const audioStream = ytdl(url, {
-          quality: 'highestaudio',
-          filter: 'audioonly',
-          requestOptions: {
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
-            }
-          }
-        });
-
-        await new Promise((resolve, reject) => {
-          const timeout = setTimeout(() => {
-            reject(new Error('Timeout ytdl-core'));
-          }, 300000);
-
-          ffmpeg(audioStream)
-            .toFormat('mp3')
-            .audioBitrate(320)
-            .audioChannels(2)
-            .audioFrequency(44100)
-            .on('end', () => {
-              clearTimeout(timeout);
-              resolve();
-            })
-            .on('error', reject)
-            .save(outputPath);
-        });
-
-        console.log('✅ Backup ytdl-core funcionou!');
-      } catch (ytdlError) {
-        console.error('❌ Ambos os métodos falharam');
-        throw new Error(`Conversão falhou: ${playDlError.message}`);
+        console.log(`🔄 Tentando método: ${method.name}`);
+        await method.fn(cleanUrl, outputPath, sanitizedTitle);
+        
+        console.log(`✅ Sucesso com ${method.name}!`);
+        success = true;
+        break;
+        
+      } catch (methodError) {
+        console.error(`❌ Falha com ${method.name}:`, methodError.message);
+        lastError = methodError;
+        continue;
       }
+    }
+
+    if (!success) {
+      throw lastError || new Error('Todos os métodos de conversão falharam');
     }
 
     res.json({
@@ -270,7 +476,7 @@ app.post('/api/convert-youtube', async (req, res) => {
     });
 
   } catch (error) {
-    console.error('🚨 Erro na conversão do YouTube:', error);
+    console.error('🚨 Erro geral:', error);
     
     if (error.message.includes('Video unavailable') || error.message.includes('unavailable')) {
       res.status(400).json({ 
@@ -289,18 +495,13 @@ app.post('/api/convert-youtube', async (req, res) => {
       });
     } else if (error.message.includes('Timeout')) {
       res.status(408).json({ 
-        error: 'Timeout na conversão. Tente novamente com um vídeo menor.',
+        error: 'Timeout na conversão. Tente novamente.',
         suggestion: 'Use vídeos de até 10 minutos para melhor performance'
-      });
-    } else if (error.message.includes('Could not extract') || error.message.includes('extract functions') || error.message.includes('Todas as tentativas')) {
-      res.status(503).json({ 
-        error: 'Ambos os métodos de conversão falharam. O YouTube pode ter mudado sua API.',
-        suggestion: 'Tente novamente em alguns minutos ou use a aba "Arquivo" para converter arquivos baixados manualmente'
       });
     } else {
       res.status(500).json({ 
-        error: `Erro interno: ${error.message}`,
-        suggestion: 'Se o problema persistir, use a conversão por arquivo'
+        error: `Erro na conversão: ${error.message}`,
+        suggestion: 'Se o problema persistir, use a conversão por arquivo na outra aba'
       });
     }
   }
@@ -315,65 +516,38 @@ app.post('/api/validate-youtube', async (req, res) => {
       return res.status(400).json({ error: 'URL é obrigatória' });
     }
 
-    if (!ytdl.validateURL(url)) {
+    if (!isValidYouTubeUrl(url)) {
       return res.status(400).json({ error: 'URL do YouTube inválida' });
     }
 
     console.log('🔍 Validando URL:', url);
 
-    // Usar play-dl diretamente para validação (mais estável)
     try {
-      console.log('✅ Validando com play-dl...');
-      const playVideoInfo = await Promise.race([
+      console.log('✅ Obtendo informações com play-dl...');
+      const videoInfo = await Promise.race([
         play.video_info(url),
         new Promise((_, reject) => 
           setTimeout(() => reject(new Error('Timeout na validação')), 15000)
         )
       ]);
       
-      if (playVideoInfo && playVideoInfo.video_details) {
+      if (videoInfo?.video_details) {
         res.json({
           valid: true,
-          title: playVideoInfo.video_details.title,
-          duration: parseInt(playVideoInfo.video_details.durationInSec || 0),
-          thumbnail: playVideoInfo.video_details.thumbnails?.[0]?.url || null
+          title: videoInfo.video_details.title,
+          duration: Number.parseInt(videoInfo.video_details.durationInSec || 0),
+          thumbnail: videoInfo.video_details.thumbnails?.[0]?.url || null
         });
       } else {
         throw new Error('Informações do vídeo não disponíveis');
       }
-    } catch (playValidationError) {
-      console.error('❌ Validação play-dl falhou:', playValidationError);
-      
-      // Tentar ytdl-core como backup
-      try {
-        console.log('🔄 Tentando backup ytdl-core para validação...');
-        const videoInfo = await Promise.race([
-          ytdl.getBasicInfo(url, {
-            requestOptions: {
-              headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
-              }
-            }
-          }),
-          new Promise((_, reject) => 
-            setTimeout(() => reject(new Error('Timeout ytdl-core')), 10000)
-          )
-        ]);
-        
-        res.json({
-          valid: true,
-          title: videoInfo.videoDetails.title,
-          duration: parseInt(videoInfo.videoDetails.lengthSeconds),
-          thumbnail: videoInfo.videoDetails.thumbnails?.[0]?.url
-        });
-      } catch (ytdlValidationError) {
-        console.error('❌ Ambas validações falharam');
-        throw new Error('Não foi possível validar este vídeo');
-      }
+    } catch (validationError) {
+      console.error('❌ Validação falhou:', validationError);
+      throw validationError;
     }
 
   } catch (error) {
-    console.error('Erro na validação:', error);
+    console.error('❌ Erro na validação:', error);
     
     if (error.message.includes('Video unavailable')) {
       res.status(400).json({ valid: false, error: 'Vídeo não disponível' });
