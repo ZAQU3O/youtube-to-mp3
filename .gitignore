@@ -1,0 +1,12 @@
+node_modules/
+dist/
+server/uploads/*
+!server/uploads/.gitkeep
+server/downloads/*
+!server/downloads/.gitkeep
+.env
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+.vscode/settings.json
